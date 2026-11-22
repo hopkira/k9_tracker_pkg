@@ -25,6 +25,7 @@ setup(
     entry_points={
         'console_scripts': [
             'uwb_tracker = k9_tracker_pkg.uwb_tracker:main',
+            'uwb_position_node = k9_tracker_pkg.uwb_position_node:main',
         ],
     },
 )
