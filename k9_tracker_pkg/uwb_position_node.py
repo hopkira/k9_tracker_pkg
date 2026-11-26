@@ -1,312 +1,169 @@
-
 #!/usr/bin/env python3
-
 import time
 import numpy as np
-from scipy.optimize import least_squares
-
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
-
 from geometry_msgs.msg import PointStamped, TransformStamped
 from visualization_msgs.msg import Marker
+from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from k9_interfaces_pkg.msg import UwbRanges
-
-from tf2_ros import (
-    Buffer,
-    TransformListener,
-    TransformBroadcaster,
-    TransformException,
-)
-
-
-FRAMES = (
-    "uwb_nose_link",
-    "uwb_tail_link",
-    "uwb_side_link",
-)
+from tf2_ros import Buffer, TransformListener, TransformBroadcaster, TransformException
+from .acquisition import IDS
+from .solver import solve
 
 
 class UWBPositionNode(Node):
-
     def __init__(self):
-        super().__init__("uwb_position_node")
+        super().__init__('uwb_position_node')
+        defaults = {'responder_ids': list(IDS), 'anchor_frames': [s+'_link' for s in IDS],
+                    'tag_height_m': .65, 'range_sigma_m': .08, 'inlier_gate_m': .20,
+                    'ambiguity_distance_m': .40, 'ambiguity_cost': .10,
+                    'max_condition': 30., 'tracking_timeout_s': .6,
+                    'max_message_age_s': .6, 'range_bias_m': [0.]*5}
+        for k, v in defaults.items():
+            self.declare_parameter(k, v)
+        self.config = {k: self.get_parameter(k).value for k in defaults}
+        ids, frames = self.config['responder_ids'], self.config['anchor_frames']
+        if len(ids) != 5 or len(set(ids)) != 5 or len(frames) != 5 or len(set(frames)) != 5:
+            raise ValueError('five unique IDs and frames required')
+        if len(self.config['range_bias_m']) != 5:
+            raise ValueError('one range bias per responder required')
+        if not np.isfinite(self.config['tag_height_m']):
+            raise ValueError('tag height must be finite')
+        if not np.isfinite(self.config['ambiguity_cost']) or self.config['ambiguity_cost'] < 0:
+            raise ValueError('ambiguity cost must be finite and nonnegative')
+        self.frames = dict(zip(ids, frames))
+        self.bias = dict(zip(ids, self.config['range_bias_m']))
+        if not np.isfinite(list(self.bias.values())).all():
+            raise ValueError('range biases must be finite')
+        for key in ('range_sigma_m', 'inlier_gate_m', 'ambiguity_distance_m',
+                    'max_condition', 'tracking_timeout_s', 'max_message_age_s'):
+            if not np.isfinite(self.config[key]) or self.config[key] <= 0:
+                raise ValueError(f'{key} must be finite and positive')
+        self.buffer = Buffer()
+        self.listener = TransformListener(self.buffer, self)
+        self.broadcaster = TransformBroadcaster(self)
+        self.pub = self.create_publisher(PointStamped, '/k9/uwb/tag_position', 10)
+        self.markers = self.create_publisher(Marker, '/k9/uwb/tag_marker', 10)
+        self.diagnostics = self.create_publisher(DiagnosticArray, '/k9/uwb/diagnostics', 10)
+        self.create_subscription(UwbRanges, '/k9/uwb/ranges', self.on_ranges, 10)
+        self.last_fix = None
+        self.visible = False
+        self.last_epoch = None
+        self.last_block = -1
+        self.started = time.monotonic()
+        self.create_timer(.2, self.timeout)
 
-        self.declare_parameter("tag_height_m", 0.85)
-        self.declare_parameter("height_sigma_m", 0.25)
-        self.declare_parameter("max_residual_m", 0.20)
-        self.declare_parameter("tracking_timeout_s", 0.6)
-
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(
-            self.tf_buffer, self
-        )
-        self.tf_broadcaster = TransformBroadcaster(self)
-
-        self.position_pub = self.create_publisher(
-            PointStamped, "/k9/uwb/tag_position", 10
-        )
-
-        self.marker_pub = self.create_publisher(
-            Marker, "/k9/uwb/tag_marker", 10
-        )
-
-        self.subscription = self.create_subscription(
-            UwbRanges,
-            "/k9/uwb/ranges",
-            self.on_ranges,
-            10,
-        )
-
-        self.previous_position = None
-        self.previous_epoch = None
-        self.last_received = None
-        self.marker_visible = False
-        self.last_tf_warning = 0.0
-
-        self.create_timer(0.1, self.check_timeout)
-
-        self.get_logger().info(
-            "UWB position estimator started"
-        )
-
-    def get_anchor_positions(self):
-        """Retrieve antenna positions relative to base_link."""
-
-        positions = []
-
-        for frame in FRAMES:
-            transform = self.tf_buffer.lookup_transform(
-                "base_link", frame, Time()
-            )
-
-            t = transform.transform.translation
-            positions.append([t.x, t.y, t.z])
-
-        return np.asarray(positions, dtype=float)
-
-    def solve_position(self, anchors, ranges):
-        """Estimate 3D position with a soft height constraint."""
-
-        tag_height = self.get_parameter(
-            "tag_height_m"
-        ).value
-
-        height_sigma = self.get_parameter(
-            "height_sigma_m"
-        ).value
-
-        if height_sigma <= 0:
-            raise ValueError("height_sigma_m must be positive")
-
-        def residuals(position):
-            errors = (
-                np.linalg.norm(
-                    anchors - position, axis=1
-                ) - ranges
-            )
-
-            # Soft prior, not a fixed-height assumption.
-            height_error = (
-                position[2] - tag_height
-            ) / height_sigma
-
-            return np.append(errors / 0.05, height_error)
-
-        # Try both sides of the robot and several heights
-        # to reduce dependence on a single initial guess.
-        starts = [
-            np.array([x, y, z], dtype=float)
-            for x in (-1.0, 0.5, 2.0)
-            for y in (-1.5, 1.5)
-            for z in (0.5, tag_height, 1.3)
-        ]
-
-        if self.previous_position is not None:
-            starts.insert(0, self.previous_position.copy())
-
-        solutions = []
-
-        for start in starts:
-            result = least_squares(
-                residuals,
-                start,
-                max_nfev=80,
-            )
-
-            if result.success:
-                position = result.x
-
-                range_errors = (
-                    np.linalg.norm(
-                        anchors - position, axis=1
-                    ) - ranges
-                )
-
-                rms = np.sqrt(np.mean(range_errors ** 2))
-
-                # Regularised objective plus weak continuity.
-                score = np.sum(result.fun ** 2)
-
-                if self.previous_position is not None:
-                    movement = np.linalg.norm(
-                        position - self.previous_position
-                    )
-                    score += (movement / 0.5) ** 2
-
-                solutions.append(
-                    (score, rms, position)
-                )
-
-        if not solutions:
-            return None, None
-
-        _, rms, position = min(
-            solutions, key=lambda s: s[0]
-        )
-
-        return position, rms
+    def diagnostic(self, reason, level=1, **fields):
+        msg = DiagnosticArray()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        status = DiagnosticStatus()
+        status.name = 'uwb_position'
+        status.hardware_id = 'k9_uwb'
+        status.level = bytes([level])  # ROS byte is a single-byte bytes object.
+        status.message = reason
+        status.values = [KeyValue(key=k, value=str(v)) for k, v in fields.items()]
+        msg.status = [status]
+        self.diagnostics.publish(msg)
 
     def on_ranges(self, msg):
-        now = time.monotonic()
-
-        if self.previous_epoch != (
-            msg.sync_epoch
-        ):
-            self.previous_position = None
-            self.previous_epoch = msg.sync_epoch
-
-        ranges = np.array(
-            [msg.nose_m, msg.tail_m, msg.side_m],
-            dtype=float,
-        )
-
-        if not np.all(np.isfinite(ranges)):
+        ids = list(msg.responder_ids)
+        if len(ids) != len(msg.ranges_m) or len(set(ids)) != len(ids) or any(i not in self.frames for i in ids):
+            self.diagnostic('invalid range array', 2)
             return
-
-        if np.any(ranges <= 0):
+        if msg.sync_epoch != self.last_epoch:
+            self.last_epoch, self.last_block = msg.sync_epoch, -1
+            self.clear_marker()
+            self.last_fix = None
+        if msg.block_index <= self.last_block:
+            self.diagnostic('duplicate or out-of-order block')
             return
-
-        try:
-            anchors = self.get_anchor_positions()
-
-        except TransformException as exc:
-            if now - self.last_tf_warning > 5.0:
-                self.get_logger().warning(
-                    f"Waiting for UWB anchor TF: {exc}"
-                )
-                self.last_tf_warning = now
+        self.last_block = msg.block_index
+        age = (self.get_clock().now()-Time.from_msg(msg.header.stamp)).nanoseconds/1e9
+        if age < -.1 or age > self.config['max_message_age_s']:
+            self.diagnostic('stale or future range block', age_s=age)
             return
-
-        position, rms = self.solve_position(
-            anchors, ranges
-        )
-
-        if position is None:
+        anchors, ranges, used, missing = [], [], [], []
+        for name, raw in zip(ids, msg.ranges_m):
+            if not np.isfinite(raw) or raw <= 0:
+                continue
+            value = raw-self.bias[name]
+            if value <= 0:
+                continue
+            try:
+                tf = self.buffer.lookup_transform('base_link', self.frames[name], Time.from_msg(msg.header.stamp))
+            except TransformException:
+                missing.append(self.frames[name])
+                continue
+            t = tf.transform.translation
+            anchors.append([t.x, t.y, t.z])
+            ranges.append(value)
+            used.append(name)
+        # Do not silently operate with an incomplete robot description.
+        if missing:
+            self.diagnostic('waiting for antenna TF', missing_frames=','.join(missing))
             return
-
-        max_residual = self.get_parameter(
-            "max_residual_m"
-        ).value
-
-        if rms > max_residual:
-            self.get_logger().warning(
-                f"Rejected UWB solution: RMS={rms:.3f}m"
-            )
+        fix, reason = solve(anchors, ranges, height=self.config['tag_height_m'],
+            sigma=self.config['range_sigma_m'], gate=self.config['inlier_gate_m'],
+            ambiguity_distance=self.config['ambiguity_distance_m'],
+            ambiguity_cost=self.config['ambiguity_cost'], max_condition=self.config['max_condition'])
+        if fix is None:
+            self.diagnostic(reason, responders=','.join(used))
             return
-
-        self.previous_position = position
-
-        self.last_received = now
-        self.publish_position(
-            position,
-            msg.header.stamp,
-        )
-
-    def publish_position(self, position, stamp):
-        x, y, z = map(float, position)
-
+        # Avoid publishing a now-stale position if solver work exceeded its budget.
+        age = (self.get_clock().now()-Time.from_msg(msg.header.stamp)).nanoseconds/1e9
+        if age > self.config['max_message_age_s']:
+            self.diagnostic('solution expired during calculation', age_s=age)
+            return
+        self.last_fix = time.monotonic()
         point = PointStamped()
-        point.header.stamp = stamp
-        point.header.frame_id = "base_link"
-
-        point.point.x = x
-        point.point.y = y
-        point.point.z = z
-
-        self.position_pub.publish(point)
-
+        point.header = msg.header
+        point.header.frame_id = 'base_link'
+        point.point.x, point.point.y, point.point.z = map(float, fix.position)
+        self.pub.publish(point)
         marker = Marker()
         marker.header = point.header
-        marker.ns = "uwb_tag"
-        marker.id = 0
-        marker.type = Marker.SPHERE
-        marker.action = Marker.ADD
-
+        marker.ns, marker.id = 'uwb_tag', 0
+        marker.type, marker.action = Marker.SPHERE, Marker.ADD
         marker.pose.position = point.point
-        marker.pose.orientation.w = 1.0
+        marker.pose.orientation.w = 1.
+        marker.scale.x = marker.scale.y = marker.scale.z = .12
+        marker.color.r, marker.color.g, marker.color.a = 1., .75, 1.
+        marker.lifetime.sec = int(self.config['tracking_timeout_s'])
+        marker.lifetime.nanosec = int((self.config['tracking_timeout_s'] % 1)*1e9)
+        self.markers.publish(marker)
+        self.visible = True
+        tf = TransformStamped()
+        tf.header = point.header
+        tf.child_frame_id = 'uwb_tag_link'
+        tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z = map(float, fix.position)
+        tf.transform.rotation.w = 1.
+        self.broadcaster.sendTransform(tf)
+        self.diagnostic(fix.status, 0 if fix.status == 'ok' else 1,
+            inliers=','.join(n for n, ok in zip(used, fix.inliers) if ok),
+            rejected=','.join(n for n, ok in zip(used, fix.inliers) if not ok),
+            residuals_m=dict(zip(used, np.round(fix.residuals, 4).tolist())),
+            rms_m=fix.rms, geometry_condition=fix.condition)
 
-        marker.scale.x = 0.12
-        marker.scale.y = 0.12
-        marker.scale.z = 0.12
+    def clear_marker(self):
+        if self.visible:
+            m = Marker()
+            m.header.frame_id = 'base_link'
+            m.header.stamp = self.get_clock().now().to_msg()
+            m.ns, m.id, m.action = 'uwb_tag', 0, Marker.DELETE
+            self.markers.publish(m)
+            self.visible = False
 
-        marker.color.r = 1.0
-        marker.color.g = 0.75
-        marker.color.b = 0.0
-        marker.color.a = 1.0
-
-        self.marker_pub.publish(marker)
-        self.marker_visible = True
-
-        transform = TransformStamped()
-        transform.header = point.header
-        transform.child_frame_id = "uwb_tag_link"
-
-        transform.transform.translation.x = x
-        transform.transform.translation.y = y
-        transform.transform.translation.z = z
-
-        # Identity is a placeholder orientation:
-        # UWB ranges measure position, not rotation.
-        transform.transform.rotation.w = 1.0
-
-        self.tf_broadcaster.sendTransform(transform)
-
-    def check_timeout(self):
-        if self.last_received is None:
-            return
-
-        timeout = self.get_parameter(
-            "tracking_timeout_s"
-        ).value
-
-        if time.monotonic() - self.last_received <= timeout:
-            return
-
-        self.previous_position = None
-
-        if self.marker_visible:
-            marker = Marker()
-            marker.header.frame_id = "base_link"
-            marker.header.stamp = (
-                self.get_clock().now().to_msg()
-            )
-            marker.ns = "uwb_tag"
-            marker.id = 0
-            marker.action = Marker.DELETE
-
-            self.marker_pub.publish(marker)
-            self.marker_visible = False
-
-    def destroy_node(self):
-        return super().destroy_node()
+    def timeout(self):
+        if time.monotonic()-(self.last_fix or self.started) > self.config['tracking_timeout_s']:
+            self.clear_marker()
+            self.diagnostic('no recent accepted fix')
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = UWBPositionNode()
-
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -315,7 +172,3 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-
-
-if __name__ == "__main__":
-    main()
