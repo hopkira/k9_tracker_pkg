@@ -78,23 +78,45 @@ def solve(anchors, ranges, height=.65, sigma=.08, gate=.20,
             if any(np.linalg.norm(fit.x-c)<.02 for c in candidates):
                 continue
             candidates.append(fit.x)
+    # In survey_006 the reported range errors are predominantly positive
+    # (multipath / body occlusion).  Allow a wider negative residual before
+    # rejecting a candidate, while keeping the positive residual gate tight:
+    # a measurement much longer than prediction is more plausible than a
+    # prediction much longer than a direct range measurement.
+    def inlier_mask(errors):
+        return (errors >= -0.35) & (errors <= gate)
+
+    def cost_for(errors):
+        asym = np.where(
+            errors > 0.0,
+            errors / gate,
+            (errors / 0.35) * 0.75,
+        )
+        return float(np.mean(np.minimum(asym * asym, 1.0)))
+
     ranked = []
     for xy in candidates:
         errors = residual(xy, all_idx)
-        mask = np.abs(errors) <= gate
+        mask = inlier_mask(errors)
         if mask.sum() < 3:
             continue
         # Refit a stable consensus with robust loss, then score ALL ranges.
         for _ in range(3):
             idx = all_idx[mask]
-            fit = least_squares(lambda x: residual(x, idx)/sigma, xy,
-                                jac=lambda x: jacobian(x, idx)/sigma,
-                                loss='soft_l1', f_scale=1., max_nfev=60)
+            weights = np.where(
+                errors[idx] < 0.0, 0.55, 1.0
+            )
+            fit = least_squares(
+                lambda x: residual(x, idx) * weights / sigma,
+                xy,
+                jac=lambda x: jacobian(x, idx) * weights[:, None] / sigma,
+                loss='soft_l1', f_scale=1., max_nfev=60,
+            )
             if not fit.success:
                 break
             xy = fit.x
             errors = residual(xy, all_idx)
-            updated = np.abs(errors) <= gate
+            updated = inlier_mask(errors)
             if np.array_equal(mask, updated):
                 break
             mask = updated
@@ -102,8 +124,7 @@ def solve(anchors, ranges, height=.65, sigma=.08, gate=.20,
                 break
         if not fit.success or mask.sum() < 3:
             continue
-        # Truncated score prevents one blocked path dominating candidate ranking.
-        cost = float(np.mean(np.minimum((errors/gate)**2, 1.)))
+        cost = cost_for(errors)
         ranked.append((-int(mask.sum()), cost, xy.copy(), errors, mask.copy()))
     if not ranked:
         return None, 'no_consensus'

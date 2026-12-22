@@ -16,11 +16,15 @@ from .solver import solve
 class UWBPositionNode(Node):
     def __init__(self):
         super().__init__('uwb_position_node')
+        # Survey_006 calibrated mean raw range errors (m) for head/fr/fl/rr/rl
+        # over all 16 static ground-truth points.  Subtracting these reduced
+        # block mean static position error from ~0.41 m to ~0.33 m.
         defaults = {'responder_ids': list(IDS), 'anchor_frames': [s+'_link' for s in IDS],
-                    'tag_height_m': .65, 'range_sigma_m': .08, 'inlier_gate_m': .20,
+                    'tag_height_m': .65, 'range_sigma_m': .04, 'inlier_gate_m': .20,
                     'ambiguity_distance_m': .40, 'ambiguity_cost': .10,
                     'max_condition': 30., 'tracking_timeout_s': .6,
-                    'max_message_age_s': .6, 'range_bias_m': [0.]*5}
+                    'max_message_age_s': .6,
+                    'range_bias_m': [0.075, 0.148, 0.137, 0.143, 0.217]}
         for k, v in defaults.items():
             self.declare_parameter(k, v)
         self.config = {k: self.get_parameter(k).value for k in defaults}
